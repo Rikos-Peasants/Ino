@@ -259,7 +259,7 @@ Environment variables are also supported: `DISCORD_TEST_BOT_TOKEN`, `DISCORD_TES
 | `/processold` | Process historical images from the past year |
 | `/bestweek` | Manually post the best image of the week |
 | `/bestmonth` | Manually post the best image of the month |
-| `/bestyear` | Manually post the best image of the year |
+| `/bestyear` | Manually post the image of the year top 3 (ties share a place) |
 | `/dbstatus` | Check MongoDB connection status |
 | `/testowner` | Test bot owner permissions |
 | `/synccommands` | Force sync slash commands to Discord |

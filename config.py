@@ -117,7 +117,13 @@ class Config:
         1282209034916855809,
         1378693276206370969
     ]
-    
+
+    # Best image posts: how many places each one shows (ties keep every image
+    # that shares a place, so a podium can hold more images than places).
+    BEST_IMAGE_PODIUM_SIZE = {"week": 1, "month": 1, "year": 3}
+    # A winner needs at least this net score (👍 - 👎).
+    BEST_IMAGE_MIN_SCORE = 1
+
     # Chat channels for redirecting conversations (also booster channels for 2x points)
     CHAT_CHANNELS = [
         1278117139428933647,

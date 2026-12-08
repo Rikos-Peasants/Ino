@@ -1380,10 +1380,11 @@ class CommandsController:
                 if hasattr(ctx, 'defer'):
                     await ctx.defer()  # This might take a while
                 
-                # Get the date range for the current year
-                now = datetime.now()
+                # This year so far, from midnight on 1 January. Naive UTC, like
+                # the created_at values stored with each image.
+                now = datetime.utcnow()
                 end_date = now
-                start_date = now.replace(month=1, day=1)  # First day of current year
+                start_date = now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
                 
                 # Use the scheduler controller to post the best image
                 scheduler_controller = self.get_scheduler_controller()
@@ -1399,9 +1400,9 @@ class CommandsController:
                 
                 # Send response based on command type
                 if hasattr(ctx, 'followup'):
-                    await ctx.followup.send("✅ Best image of the year has been posted to each image channel!", ephemeral=True)
+                    await ctx.followup.send("✅ Image of the year (top 3) has been posted to each image channel!", ephemeral=True)
                 else:
-                    await ctx.send("✅ Best image of the year has been posted to each image channel!")
+                    await ctx.send("✅ Image of the year (top 3) has been posted to each image channel!")
                 
             except Exception as e:
                 error_embed = EmbedViews.error_embed(f"Failed to post best image: {str(e)}")

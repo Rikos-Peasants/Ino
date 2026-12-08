@@ -252,65 +252,60 @@ class MongoLeaderboardManager:
             logger.error(f"Error updating image message score: {e}")
             return False
 
-    async def get_best_image(self, channel_id: str, start_date: datetime, end_date: datetime) -> Optional[Dict]:
-        """Get the best image in a channel for a given time period"""
+    async def get_best_image_candidates(
+        self,
+        channel_id: str,
+        start_date: datetime,
+        end_date: datetime,
+        pool_size: int = 25,
+        max_pool: int = 60,
+    ) -> Tuple[List[Dict], int]:
+        """The images that could place for a period, plus how many images the
+        period had in total.
+
+        Returns the top ``pool_size`` by stored score and everything tied with
+        the last of them (up to ``max_pool``), so a tie at the edge of the pool
+        is never cut in half. The pool is deliberately bigger than the podium:
+        stored scores can be stale, and the caller re-checks them against
+        Discord before ranking.
+        """
+        query = {
+            "channel_id": str(channel_id),
+            "created_at": {"$gte": start_date, "$lt": end_date},
+        }
+        sort = [("score", DESCENDING), ("thumbs_down", 1), ("created_at", 1)]
         try:
-            # Log the query parameters for debugging
-            logger.info(f"Searching for best image in channel {channel_id} from {start_date} to {end_date}")
-            
-            # First, let's see how many images we have in this time period
-            count = self.images_collection.count_documents({
-                "channel_id": str(channel_id),
-                "created_at": {
-                    "$gte": start_date,
-                    "$lt": end_date
-                }
-            })
-            
-            logger.info(f"Found {count} images in the specified time period")
-            
-            if count == 0:
-                logger.info("No images found in the time period")
-                return None
-            
-            # Query for the highest scored image in the time period
-            result = self.images_collection.find_one(
-                {
-                    "channel_id": str(channel_id),
-                    "created_at": {
-                        "$gte": start_date,
-                        "$lt": end_date
-                    }
-                },
-                sort=[("score", DESCENDING)]
+            total = await asyncio.to_thread(self.images_collection.count_documents, query)
+            if total == 0:
+                return [], 0
+
+            top = await asyncio.to_thread(
+                lambda: list(self.images_collection.find(query, sort=sort).limit(pool_size))
             )
-            
-            if result:
-                logger.info(f"Best image found: Message ID {result['message_id']}, Score: {result['score']}, Author: {result['author_name']}")
-                
-                # Also log the top 3 images for comparison
-                top_images = list(self.images_collection.find(
-                    {
-                        "channel_id": str(channel_id),
-                        "created_at": {
-                            "$gte": start_date,
-                            "$lt": end_date
-                        }
-                    },
-                    sort=[("score", DESCENDING)]
-                ).limit(3))
-                
-                logger.info("Top 3 images in period:")
-                for i, img in enumerate(top_images, 1):
-                    logger.info(f"  {i}. Score: {img['score']}, Author: {img['author_name']}, ID: {img['message_id']}")
-            else:
-                logger.warning("Query returned no results despite having images in the collection")
-            
-            return result
-            
+            if len(top) < pool_size:
+                return top, total
+
+            edge_score = top[-1].get("score", 0)
+            pool = await asyncio.to_thread(
+                lambda: list(
+                    self.images_collection.find(
+                        {**query, "score": {"$gte": edge_score}}, sort=sort
+                    ).limit(max_pool)
+                )
+            )
+            return pool, total
         except Exception as e:
-            logger.error(f"Error getting best image: {e}")
-            return None
+            logger.error(f"Error getting best image candidates: {e}")
+            return [], 0
+
+    async def get_best_image(self, channel_id: str, start_date: datetime, end_date: datetime) -> Optional[Dict]:
+        """The top image in a channel for a period, using the same ranking and
+        tie-breaks as the best-image posts (stored scores, no Discord check)."""
+        from models.best_image_ranking import best_image
+
+        candidates, total = await self.get_best_image_candidates(channel_id, start_date, end_date)
+        logger.info(f"Best image search in channel {channel_id} from {start_date} to {end_date}: {total} images")
+        return best_image(candidates)
 
     async def delete_image_message(self, message_id: str):
         """Delete an image message from the database"""

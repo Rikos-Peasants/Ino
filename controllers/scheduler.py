@@ -17,22 +17,41 @@ def _utcnow_naive() -> datetime:
 
 logger = logging.getLogger(__name__)
 
-class ImageMessage:
-    """Wrapper class for image messages to work with embed views"""
-    def __init__(self, data: dict):
-        self.id = int(data['message_id'])
-        self.channel: Optional[discord.abc.GuildChannel] = None
-        self.author: Optional[Union[discord.User, 'DummyUser']] = None
-        self.created_at = data['created_at']
-        self.jump_url = data['jump_url']
-        self.attachments = []
-        self.embeds = []
+_IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.gif', '.webp')
 
-class DummyUser:
-    """Dummy user class for when user is not found"""
-    def __init__(self, name: str):
-        self.display_name = name
-        self.display_avatar = None
+
+async def count_image_votes(message: discord.Message) -> Tuple[int, int]:
+    """Human 👍 and 👎 on a message, counted the same way as the live
+    reaction handler: the reaction count minus one if a bot is among them."""
+    counts = {'👍': 0, '👎': 0}
+    for reaction in message.reactions:
+        emoji = str(reaction.emoji)
+        if emoji not in counts:
+            continue
+        count = reaction.count
+        if reaction.me:
+            count -= 1
+        else:
+            async for user in reaction.users():
+                if user.bot:
+                    count -= 1
+                    break
+        counts[emoji] = max(0, count)
+    return counts['👍'], counts['👎']
+
+
+def message_image_url(message: discord.Message) -> Optional[str]:
+    """The current URL of a message's image (attachment first, then embed)."""
+    for attachment in message.attachments:
+        content_type = getattr(attachment, "content_type", None) or ""
+        if content_type.startswith("image/") or attachment.filename.lower().endswith(_IMAGE_EXTENSIONS):
+            return attachment.url
+    for embed in message.embeds:
+        if embed.image and embed.image.url:
+            return embed.image.url
+        if embed.thumbnail and embed.thumbnail.url:
+            return embed.thumbnail.url
+    return None
 
 class SchedulerController:
     """Controller for handling scheduled tasks like best image posts"""
@@ -201,149 +220,178 @@ class SchedulerController:
             logger.error(f"Error in yearly best image task: {e}")
     
     async def _post_best_image(self, period: str, start_date: datetime, end_date: datetime):
-        """Find and post the best image for the given period"""
+        """Find and post the best image(s) for the period in each image channel.
+
+        Week and month crown a winner; the year gets a top-3 podium (see
+        ``Config.BEST_IMAGE_PODIUM_SIZE``). Ties are settled by
+        ``models.best_image_ranking``: net score, then fewer 👎, and anything
+        still level shares the place. Each channel is handled on its own, so
+        one failing channel never stops the other from getting its post.
+        """
+        guild = self.bot.get_guild(Config.GUILD_ID)
+        if not guild:
+            logger.error(f"Could not find guild {Config.GUILD_ID}")
+            return
+
+        leaderboard_manager = getattr(self.bot, 'leaderboard_manager', None)
+        if not leaderboard_manager or not hasattr(leaderboard_manager, 'get_best_image_candidates'):
+            logger.error("Leaderboard manager not available")
+            return
+
+        logger.info(f"Finding best {period} image from {start_date.strftime('%Y-%m-%d %H:%M')} to {end_date.strftime('%Y-%m-%d %H:%M')}")
+
+        for channel_id in Config.IMAGE_REACTION_CHANNELS:
+            channel = guild.get_channel(channel_id)
+            if not channel:
+                logger.warning(f"Could not find channel {channel_id}")
+                continue
+            if not isinstance(channel, (discord.TextChannel, discord.Thread, discord.VoiceChannel, discord.StageChannel)):
+                logger.warning(f"Channel {channel_id} is not a messageable channel")
+                continue
+            try:
+                await self._post_best_image_in_channel(channel, leaderboard_manager, period, start_date, end_date)
+            except Exception as e:
+                logger.error(f"Error posting {period}ly best image in #{channel.name}: {e}", exc_info=True)
+
+    async def _post_best_image_in_channel(self, channel, leaderboard_manager, period: str,
+                                          start_date: datetime, end_date: datetime):
+        podium, total = await self._build_best_image_podium(channel, leaderboard_manager, period, start_date, end_date)
+
+        if podium.empty:
+            reason = "no_images" if total == 0 else "no_votes"
+            logger.info(f"No {period}ly winner in #{channel.name} ({reason}, {total} images)")
+            embed = EmbedViews.no_winner_embed(period, reason=reason)
+            embed.add_field(name="📍 Channel", value=f"#{channel.name}", inline=False)
+            embed.add_field(
+                name="🔍 Search Period",
+                value=f"From {start_date.strftime('%B %d, %Y')} to {end_date.strftime('%B %d, %Y')}",
+                inline=False,
+            )
+            await channel.send(embed=embed)
+            return
+
+        embeds = EmbedViews.best_image_podium_embeds(
+            period, podium, channel.name, start_date, end_date, total
+        )
+        await channel.send(embeds=embeds, allowed_mentions=discord.AllowedMentions.none())
+
+        summary = "; ".join(
+            f"{p.place}: " + ", ".join(f"{img.get('author_name')} ({img.get('score')})" for img in p.images)
+            for p in podium.places
+        )
+        logger.info(f"Posted {period}ly best image in #{channel.name}: {summary}")
+
+        await self._award_best_image_winners(podium, period)
+
+    async def _build_best_image_podium(self, channel, leaderboard_manager, period: str,
+                                       start_date: datetime, end_date: datetime):
+        """Rank the period's images, after re-checking the contenders against
+        Discord. Returns ``(podium, total_images_in_period)``."""
+        from models.best_image_ranking import build_podium
+
+        candidates, total = await leaderboard_manager.get_best_image_candidates(
+            channel_id=str(channel.id), start_date=start_date, end_date=end_date
+        )
+        if not candidates:
+            return build_podium([]), total
+
+        refreshed = await self._refresh_best_image_candidates(channel, leaderboard_manager, candidates)
+        podium = build_podium(
+            refreshed,
+            size=Config.BEST_IMAGE_PODIUM_SIZE.get(period, 1),
+            min_score=Config.BEST_IMAGE_MIN_SCORE,
+        )
+        return podium, total
+
+    async def _refresh_best_image_candidates(self, channel, leaderboard_manager, candidates: List[dict]) -> List[dict]:
+        """Re-read each contender from Discord before it can win.
+
+        * Live 👍/👎 counts, in case votes changed while the bot was offline
+          (the stored score is corrected too).
+        * A fresh image link: Discord attachment links expire, so a picture
+          from January would otherwise show as broken in a yearly post.
+        * Deleted posts are dropped instead of being crowned.
+        If Discord can't be reached for a message, the stored data is used.
+        """
+        semaphore = asyncio.Semaphore(5)
+
+        async def refresh(doc: dict) -> Optional[dict]:
+            async with semaphore:
+                return await self._refresh_best_image_candidate(channel, leaderboard_manager, doc)
+
+        results = await asyncio.gather(*(refresh(doc) for doc in candidates))
+        return [doc for doc in results if doc is not None]
+
+    async def _refresh_best_image_candidate(self, channel, leaderboard_manager, doc: dict) -> Optional[dict]:
         try:
-            guild = self.bot.get_guild(Config.GUILD_ID)
-            if not guild:
-                logger.error(f"Could not find guild {Config.GUILD_ID}")
-                return
-            
-            logger.info(f"Finding best {period} image from {start_date.strftime('%Y-%m-%d %H:%M')} to {end_date.strftime('%Y-%m-%d %H:%M')}")
-            
-            # Get leaderboard manager
-            leaderboard_manager = getattr(self.bot, 'leaderboard_manager', None)
-            if not leaderboard_manager:
-                logger.error("Leaderboard manager not available")
-                return
-            
-            # Find the best image from each channel separately
-            for channel_id in Config.IMAGE_REACTION_CHANNELS:
-                channel = guild.get_channel(channel_id)
-                if not channel:
-                    logger.warning(f"Could not find channel {channel_id}")
-                    continue
-                
-                # Check if channel is a messageable channel
-                if not isinstance(channel, (discord.TextChannel, discord.Thread, discord.VoiceChannel, discord.StageChannel)):
-                    logger.warning(f"Channel {channel_id} is not a messageable channel")
-                    continue
-                
-                logger.info(f"Finding best image in #{channel.name} (ID: {channel_id}) for {period}")
-                
-                # Get the best image from MongoDB
-                if hasattr(leaderboard_manager, 'get_best_image'):
-                    best_image = await leaderboard_manager.get_best_image(
-                        channel_id=str(channel_id),
-                        start_date=start_date,
-                        end_date=end_date
-                    )
-                else:
-                    logger.error("get_best_image method not available on leaderboard manager")
-                    continue
-                
-                if not best_image:
-                    logger.info(f"No images found for {period}ly best image in #{channel.name}")
-                    # Post a "no winner" message in this channel
-                    embed = EmbedViews.no_winner_embed(period)
-                    embed.add_field(
-                        name="📍 Channel",
-                        value=f"#{channel.name}",
-                        inline=False
-                    )
-                    embed.add_field(
-                        name="🔍 Search Period",
-                        value=f"From {start_date.strftime('%B %d, %Y')} to {end_date.strftime('%B %d, %Y')}",
-                        inline=False
-                    )
-                    await channel.send(embed=embed)
-                    continue
-                
-                logger.info(f"Found winning image in #{channel.name}: {best_image['author_name']} with score {best_image['score']}")
-                
-                # Create message object
-                message = ImageMessage(best_image)
-                message.channel = channel
-                
-                # Get the author
+            message = await channel.fetch_message(int(doc["message_id"]))
+        except discord.NotFound:
+            logger.info(f"Best image candidate {doc.get('message_id')} was deleted; skipping it")
+            return None
+        except (discord.Forbidden, discord.HTTPException, ValueError, KeyError) as e:
+            logger.warning(f"Could not re-check best image candidate {doc.get('message_id')}: {e}")
+            return doc
+
+        fresh = dict(doc)
+        try:
+            thumbs_up, thumbs_down = await count_image_votes(message)
+        except discord.HTTPException as e:
+            logger.warning(f"Could not recount votes on {doc.get('message_id')}: {e}")
+            thumbs_up, thumbs_down = int(doc.get("thumbs_up") or 0), int(doc.get("thumbs_down") or 0)
+
+        fresh.update(
+            thumbs_up=thumbs_up,
+            thumbs_down=thumbs_down,
+            score=thumbs_up - thumbs_down,
+            author_name=message.author.display_name,
+            jump_url=message.jump_url,
+        )
+        avatar = getattr(message.author, "display_avatar", None)
+        if avatar is not None:
+            fresh["author_avatar_url"] = str(avatar.url)
+        image_url = message_image_url(message)
+        if image_url:
+            fresh["image_url"] = image_url
+
+        if (thumbs_up, thumbs_down) != (int(doc.get("thumbs_up") or 0), int(doc.get("thumbs_down") or 0)):
+            logger.info(
+                f"Best image candidate {doc.get('message_id')} had a stale score "
+                f"({doc.get('thumbs_up')}/{doc.get('thumbs_down')} -> {thumbs_up}/{thumbs_down}); corrected"
+            )
+            try:
+                await leaderboard_manager.update_image_message_score(str(doc["message_id"]), thumbs_up, thumbs_down)
+            except Exception as e:
+                logger.warning(f"Could not save corrected score for {doc.get('message_id')}: {e}")
+        return fresh
+
+    async def _award_best_image_winners(self, podium, period: str):
+        """Give the winner achievement to every author sharing 1st place
+        (once each, even with several winning images)."""
+        events_controller = getattr(self.bot, 'events_controller', None)
+        quest_manager = getattr(events_controller, 'quest_manager', None) if events_controller else None
+        if not quest_manager:
+            return
+
+        names = {str(img.get("author_id")): img.get("author_name") for img in podium.winners}
+        for author_id in podium.winner_author_ids():
+            try:
+                achievement = await quest_manager.award_competition_achievement(
+                    user_id=int(author_id),
+                    user_name=names.get(author_id) or "Unknown",
+                    competition_type=period,
+                )
+            except Exception as e:
+                logger.error(f"Error awarding {period} achievement to {author_id}: {e}")
+                continue
+            if achievement and await should_dm(self.bot, int(author_id), "achievements"):
                 try:
-                    user = await self.bot.fetch_user(int(best_image['author_id']))
-                    message.author = user
-                    logger.info(f"Found author: {user.display_name}")
+                    author = await self.bot.fetch_user(int(author_id))
+                    await author.send(embed=EmbedViews.achievement_earned_embed(achievement))
+                except discord.Forbidden:
+                    pass
                 except Exception as e:
-                    logger.warning(f"Could not fetch user {best_image['author_id']}: {e}")
-                    # If user not found, create a dummy user
-                    message.author = DummyUser(best_image['author_name'])
-                
-                # Create and post the winning image embed using custom embed creation
-                # Since we don't have the actual Discord message, create a custom embed
-                embed = discord.Embed(
-                    title=f"{'🥇' if period == 'week' else '👑' if period == 'month' else '🏆'} Best Image of the {period.title()}!",
-                    description=f"Congratulations to **{best_image['author_name']}** for the most upvoted image!\n\n"
-                               f"**Net Score:** {best_image['score']} upvotes (👍 - 👎)\n"
-                               f"**Channel:** #{channel.name}\n"
-                               f"**Posted:** {best_image['created_at'].strftime('%B %d, %Y')}",
-                    color=discord.Color.gold() if period == 'week' else discord.Color.purple() if period == 'month' else discord.Color.red(),
-                    timestamp=datetime.utcnow()
-                )
-                
-                # Add the image URL from our database
-                embed.set_image(url=best_image['image_url'])
-                
-                embed.add_field(
-                    name="🏆 Winner in this Channel",
-                    value=f"Most upvoted image in #{channel.name}",
-                    inline=False
-                )
-                
-                # Add reaction counts
-                embed.add_field(
-                    name="👍 Upvotes",
-                    value=str(best_image['thumbs_up']),
-                    inline=True
-                )
-                embed.add_field(
-                    name="👎 Downvotes",
-                    value=str(best_image['thumbs_down']),
-                    inline=True
-                )
-                
-                # Add search period info
-                embed.add_field(
-                    name="🔍 Search Period",
-                    value=f"From {start_date.strftime('%B %d, %Y')} to {end_date.strftime('%B %d, %Y')}",
-                    inline=False
-                )
-                
-                logger.info(f"Posting winning image embed in #{channel.name}")
-                await channel.send(embed=embed)
-                
-                # Award achievement if quest manager is available
-                events_controller = getattr(self.bot, 'events_controller', None)
-                if events_controller and hasattr(events_controller, 'quest_manager') and events_controller.quest_manager:
-                    try:
-                        author_id = int(best_image['author_id'])
-                        achievement = await events_controller.quest_manager.award_competition_achievement(
-                            user_id=author_id,
-                            user_name=best_image['author_name'],
-                            competition_type=period
-                        )
-                        if achievement and await should_dm(self.bot, author_id, "achievements"):
-                            try:
-                                author = await self.bot.fetch_user(author_id)
-                                embed_achievement = EmbedViews.achievement_earned_embed(achievement)
-                                await author.send(embed=embed_achievement)
-                            except discord.Forbidden:
-                                pass
-                            except Exception as e:
-                                logger.error(f"Error sending achievement DM: {e}")
-                    except Exception as e:
-                        logger.error(f"Error awarding achievement: {e}")
-                
-                logger.info(f"Posted {period}ly best image in #{channel.name} by {best_image['author_name']} with {best_image['score']} net upvotes")
-                
-        except Exception as e:
-            logger.error(f"Error posting {period}ly best image: {e}")
-    
+                    logger.error(f"Error sending achievement DM: {e}")
+
     @weekly_best_image.before_loop
     async def before_weekly_task(self):
         """Wait until the bot is ready before starting weekly task"""

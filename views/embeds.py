@@ -197,19 +197,216 @@ class EmbedViews:
         return embed
     
     @staticmethod
-    def no_winner_embed(period: str) -> discord.Embed:
-        """Create an embed when no images are found for the period"""
+    def no_winner_embed(period: str, reason: str = "no_images") -> discord.Embed:
+        """Create an embed when nothing won for the period.
+
+        ``reason`` is "no_images" (nothing posted) or "no_votes" (images were
+        posted, but none ended up with a positive net score).
+        """
+        if reason == "no_votes":
+            description = (
+                f"Images were posted in this channel during the past {period}, "
+                f"but none finished with more 👍 than 👎.\n\n"
+                f"Vote for your favourites so there's a winner next {period}!"
+            )
+        else:
+            description = (
+                f"No images were posted in this channel during the past {period}.\n\n"
+                f"Keep sharing your amazing images here for a chance to win next {period}!"
+            )
         embed = discord.Embed(
             title=f"📭 No Best Image of the {period.title()}",
-            description=f"No images were posted in this channel during the past {period}.\n\n"
-                       f"Keep sharing your amazing images here for a chance to win next {period}!",
+            description=description,
             color=discord.Color.light_grey(),
             timestamp=datetime.utcnow()
         )
-        
+
         embed.set_footer(text=f"Better luck next {period} in this channel!")
-        
+
         return embed
+
+    # ---- Best image of the week / month / year --------------------------
+
+    _BEST_IMAGE_STYLE = {
+        "week": ("🥇", "Best Image of the Week", discord.Color.gold()),
+        "month": ("👑", "Best Image of the Month", discord.Color.purple()),
+        "year": ("🏆", "Image of the Year", discord.Color.red()),
+    }
+    _PLACE_COLORS = {
+        1: discord.Color.gold(),
+        2: discord.Color.from_rgb(192, 192, 192),
+        3: discord.Color.from_rgb(205, 127, 50),
+    }
+    BEST_IMAGE_RULE_FOOTER = "Ranked by net score (👍 − 👎) · same score: fewer 👎 ranks higher · still level: the place is shared"
+
+    @staticmethod
+    def _best_image_title(period: str, start_date: datetime, end_date: datetime) -> str:
+        trophy, title, _ = EmbedViews._BEST_IMAGE_STYLE.get(period, EmbedViews._BEST_IMAGE_STYLE["year"])
+        if period == "year":
+            return f"{trophy} {title} {start_date.year}"
+        if period == "month":
+            return f"{trophy} {title} · {start_date.strftime('%B %Y')}"
+        return f"{trophy} {title}"
+
+    @staticmethod
+    def _search_period_text(start_date: datetime, end_date: datetime, total_images: int) -> str:
+        # The end of the range is exclusive (midnight of the next period).
+        from datetime import timedelta
+        last_day = end_date - timedelta(microseconds=1)
+        span = f"{start_date.strftime('%B %d, %Y')} – {last_day.strftime('%B %d, %Y')}"
+        noun = "image" if total_images == 1 else "images"
+        return f"Picked from **{total_images:,}** {noun} posted {span}"
+
+    @staticmethod
+    def _image_link(img: dict) -> str:
+        name = discord.utils.escape_markdown(str(img.get("author_name") or "Unknown"))
+        url = img.get("jump_url")
+        return f"[{name}]({url})" if url else f"**{name}**"
+
+    @staticmethod
+    def _votes_text(img: dict) -> str:
+        return f"**{int(img.get('score') or 0)}** net (👍 {int(img.get('thumbs_up') or 0)} · 👎 {int(img.get('thumbs_down') or 0)})"
+
+    @staticmethod
+    def _place_names(place, limit: int = 6) -> str:
+        # A big tie would otherwise blow Discord's 6000-character message cap.
+        names = [EmbedViews._image_link(img) for img in place.images[:limit]]
+        extra = len(place.images) - limit
+        if extra > 0:
+            names.append(f"{extra} more")
+        return " & ".join(names)
+
+    @staticmethod
+    def _tie_lines(podium) -> list:
+        from models.best_image_ranking import place_label
+        on_podium = {id(p) for p in podium.places}
+        lines = []
+        for tb in podium.tie_breaks:
+            if id(tb.lower) in on_podium:
+                lines.append(
+                    f"{place_label(tb.higher.place)} and {place_label(tb.lower.place)} were both on "
+                    f"**{tb.score}** net, so fewer 👎 decided it ({tb.higher.downvotes} vs {tb.lower.downvotes})."
+                )
+            else:
+                lines.append(
+                    f"{EmbedViews._place_names(tb.lower)} also reached **{tb.score}** net, but with more 👎 "
+                    f"({tb.lower.downvotes} vs {tb.higher.downvotes}), so just missed out."
+                )
+        for place in podium.places:
+            if place.shared:
+                lines.append(
+                    f"{place_label(place.place)} is **shared**: {len(place.images)} images are level on net score "
+                    f"*and* 👎, so nobody is split by a coin flip."
+                )
+        return lines
+
+    @staticmethod
+    def _image_embed(img: dict, place, period: str) -> discord.Embed:
+        from models.best_image_ranking import place_label
+        label = place_label(place.place) + (" (shared)" if place.shared else "")
+        created = img.get("created_at")
+        posted = created.strftime('%B %d, %Y') if isinstance(created, datetime) else "Unknown date"
+        embed = discord.Embed(
+            title=f"{label} · {int(img.get('score') or 0)} net",
+            url=img.get("jump_url") or None,
+            description=(
+                f"👍 {int(img.get('thumbs_up') or 0)} · 👎 {int(img.get('thumbs_down') or 0)}\n"
+                f"Posted {posted}"
+                + (f"\n[Jump to the post]({img['jump_url']})" if img.get("jump_url") else "")
+            ),
+            color=EmbedViews._PLACE_COLORS.get(place.place, discord.Color.blurple()),
+        )
+        embed.set_author(name=str(img.get("author_name") or "Unknown"), icon_url=img.get("author_avatar_url") or None)
+        if img.get("image_url"):
+            embed.set_image(url=img["image_url"])
+        return embed
+
+    @staticmethod
+    def best_image_podium_embeds(
+        period: str,
+        podium,
+        channel_name: str,
+        start_date: datetime,
+        end_date: datetime,
+        total_images: int,
+    ) -> list:
+        """Embeds for a best-image post, ready for ``channel.send(embeds=...)``.
+
+        One winner and nothing else to show: a single embed with the image.
+        Otherwise a header embed with the podium and how ties were settled,
+        followed by one embed per image (at most nine, Discord's limit is ten).
+        """
+        from models.best_image_ranking import place_label
+
+        _, _, period_color = EmbedViews._BEST_IMAGE_STYLE.get(period, EmbedViews._BEST_IMAGE_STYLE["year"])
+        title = EmbedViews._best_image_title(period, start_date, end_date)
+        channel = f"#{channel_name}"
+        tie_lines = EmbedViews._tie_lines(podium)
+        images = podium.images()
+
+        if len(images) == 1:
+            place = podium.places[0]
+            img = images[0]
+            embed = discord.Embed(
+                title=title,
+                url=img.get("jump_url") or None,
+                description=(
+                    f"Congratulations to {EmbedViews._image_link(img)} for the most upvoted image in {channel}!\n\n"
+                    f"{EmbedViews._votes_text(img)}"
+                ),
+                color=period_color,
+                timestamp=datetime.utcnow(),
+            )
+            embed.set_author(name=str(img.get("author_name") or "Unknown"), icon_url=img.get("author_avatar_url") or None)
+            if img.get("image_url"):
+                embed.set_image(url=img["image_url"])
+            if tie_lines:
+                embed.add_field(name="🤝 Tie-break", value="\n".join(tie_lines)[:1024], inline=False)
+            embed.add_field(name="🔍 Search Period", value=EmbedViews._search_period_text(start_date, end_date, total_images), inline=False)
+            embed.set_footer(text=EmbedViews.BEST_IMAGE_RULE_FOOTER)
+            return [embed]
+
+        winners = podium.places[0]
+        if len(podium.places) > 1:
+            intro = f"The most loved images in {channel}. Congratulations to everyone on the podium!"
+        elif winners.shared:
+            intro = f"It's a tie! These images share the top spot in {channel}."
+        else:
+            intro = f"Congratulations to everyone on the podium in {channel}!"
+
+        lines = []
+        for place in podium.places:
+            shared = " *(shared)*" if place.shared else ""
+            lines.append(f"{place_label(place.place)}{shared} {EmbedViews._place_names(place)} · {EmbedViews._votes_text(place.images[0])}")
+
+        header = discord.Embed(
+            title=title,
+            description=(intro + "\n\n" + "\n".join(lines))[:4096],
+            color=period_color,
+            timestamp=datetime.utcnow(),
+        )
+        if tie_lines:
+            header.add_field(name="🤝 How ties were settled", value="\n".join(tie_lines)[:1024], inline=False)
+        if podium.overflow:
+            header.add_field(
+                name="➕ Also on the podium",
+                value=(
+                    f"{len(podium.overflow)} more tied image(s) placed but aren't pictured: "
+                    f"Discord only fits {len(images) - len(podium.overflow)} pictures in one post. "
+                    + " · ".join(EmbedViews._image_link(img) for img in podium.overflow[:10])
+                )[:1024],
+                inline=False,
+            )
+        header.add_field(name="🔍 Search Period", value=EmbedViews._search_period_text(start_date, end_date, total_images), inline=False)
+        header.set_footer(text=EmbedViews.BEST_IMAGE_RULE_FOOTER)
+
+        embeds = [header]
+        overflow_ids = {id(img) for img in podium.overflow}
+        for place in podium.places:
+            for img in place.images:
+                if id(img) not in overflow_ids:
+                    embeds.append(EmbedViews._image_embed(img, place, period))
+        return embeds
     
     @staticmethod
     def warning_embed(user: discord.Member, moderator: discord.Member, reason: str, warning_count: int, action: str) -> discord.Embed:
