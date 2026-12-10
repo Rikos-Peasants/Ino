@@ -94,6 +94,9 @@ class Config:
     SCAM_IMAGE_BURST_TIMEOUT_ENABLED = os.getenv('SCAM_IMAGE_BURST_TIMEOUT_ENABLED', 'true').lower() == 'true'
     SCAM_IMAGE_BURST_TIMEOUT_SECONDS = get_int_env('SCAM_IMAGE_BURST_TIMEOUT_SECONDS', 180)
     SCAM_IMAGE_BURST_DM_SECURITY_NOTICE = os.getenv('SCAM_IMAGE_BURST_DM_SECURITY_NOTICE', 'true').lower() == 'true'
+    # Longest one image download or blocklist lookup may take, and one burst check, before the scan logs it and moves on
+    SCAM_IMAGE_SCAN_STEP_TIMEOUT_SECONDS = get_int_env('SCAM_IMAGE_SCAN_STEP_TIMEOUT_SECONDS', 20)
+    SCAM_IMAGE_BURST_CHECK_TIMEOUT_SECONDS = get_int_env('SCAM_IMAGE_BURST_CHECK_TIMEOUT_SECONDS', 60)
     
     # Moderation system default role IDs (can be configured per guild)
     DEFAULT_MODERATION_REVIEW_ROLE_ID = 1372477845997359244  # Seraphs role (default reviewers)

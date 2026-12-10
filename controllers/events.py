@@ -739,6 +739,10 @@ class EventsController:
         @self.bot.event
         async def on_message_delete(message: discord.Message):
             await self._handle_message_delete(message)
+
+        @self.bot.event
+        async def on_message_edit(before: discord.Message, after: discord.Message):
+            await self._handle_message_edit(before, after)
         
         @self.bot.event
         async def on_command_error(ctx: commands.Context, error: commands.CommandError):
@@ -2624,9 +2628,24 @@ class EventsController:
             return False
         try:
             return await scam_image_controller.scan_message(message)
-        except Exception as e:
-            logger.error(f"Error in scam image detection: {e}")
+        except Exception:
+            # With the traceback: a bare str(e) is empty for a timeout, which
+            # left a failed scan indistinguishable from a clean one.
+            logger.exception(f"Error in scam image detection for message {message.id}")
             return False
+
+    async def _handle_message_edit(self, before: discord.Message, after: discord.Message):
+        """Scan images that arrive in an edit instead of with the message.
+
+        Only new attachments trigger it, so ordinary text edits cost nothing.
+        """
+        if not after.guild or after.guild.id != Config.GUILD_ID:
+            return
+        if after.author.bot and not getattr(Config, "SCAM_IMAGE_SCAN_BOT_MESSAGES", False):
+            return
+        seen = {getattr(attachment, "id", None) for attachment in message_attachments(before)}
+        if any(getattr(attachment, "id", None) not in seen for attachment in message_attachments(after)):
+            await self._handle_scam_image_detection(after)
     
     async def _safe_reply(self, ctx: commands.Context, message: str) -> None:
         """Reply to a command, tolerating an interaction that is already gone.

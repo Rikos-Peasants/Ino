@@ -92,6 +92,11 @@ class ScamImageController:
         self.image_burst_timeout_enabled = getattr(Config, "SCAM_IMAGE_BURST_TIMEOUT_ENABLED", True)
         self.image_burst_timeout_seconds = getattr(Config, "SCAM_IMAGE_BURST_TIMEOUT_SECONDS", 180)
         self.image_burst_dm_security_notice = getattr(Config, "SCAM_IMAGE_BURST_DM_SECURITY_NOTICE", True)
+        # Upper bounds on one download or blocklist lookup, and on one burst
+        # check (which can delete, time out and DM), so a stalled call is
+        # logged instead of silently swallowing the scan.
+        self.scan_step_timeout_seconds = getattr(Config, "SCAM_IMAGE_SCAN_STEP_TIMEOUT_SECONDS", 20)
+        self.burst_check_timeout_seconds = getattr(Config, "SCAM_IMAGE_BURST_CHECK_TIMEOUT_SECONDS", 60)
         self._image_burst_entries = []
         self._image_burst_confirmation_keys = set()
         self._image_burst_suppressed_until = {}
@@ -836,87 +841,160 @@ class ScamImageController:
         if not self.enabled or not attachments:
             return False
 
-        for attachment in attachments:
-            if attachment.size > self.max_attachment_bytes:
-                continue
-            if not self.manager.is_supported_image(attachment.filename):
-                continue
-            try:
-                body = await attachment.read(use_cached=True)
-            except discord.HTTPException:
-                logger.warning(f"Could not read attachment {attachment.filename} from message {message.id}")
-                continue
+        images = [
+            attachment
+            for attachment in attachments
+            if attachment.size <= self.max_attachment_bytes
+            and self.manager.is_supported_image(attachment.filename)
+        ]
+        if not images:
+            return False
+        # One line per scanned message. Without it a scan that never finished
+        # looked exactly like a scan that found nothing.
+        logger.info(
+            "Scam scan: %d image(s) from %s (%s) in #%s, message %s",
+            len(images),
+            message.author,
+            message.author.id,
+            getattr(message.channel, "name", message.channel.id),
+            message.id,
+        )
 
-            match = await asyncio.to_thread(self.manager.find_match, attachment.filename, body, self.dhash_distance)
-            if not match:
-                if alert_on_burst and burst_eligible:
-                    await self._maybe_send_repeated_image_burst_alert(message, attachment)
+        # Every image is checked against the blocklist before any burst
+        # bookkeeping, so a known scam image is acted on even when it is not
+        # the first one in the message and the burst check is slow.
+        unmatched = []
+        for attachment in images:
+            body, match = await self._read_and_match(message, attachment)
+            if body is None:
                 continue
+            if match:
+                return await self._handle_signature_match(
+                    message, attachment, body, match, force_delete, alert_on_burst, burst_eligible
+                )
+            unmatched.append(attachment)
 
-            detection_id = await asyncio.to_thread(
-                self.manager.record_detection,
-                message,
-                attachment,
-                match,
-                burst_eligible=burst_eligible,
-            )
-            should_delete = self.delete_matches if force_delete is None else force_delete
-            deleted = False
-            delete_error = None
-            # Copied from the bytes already in hand, before the delete below
-            # takes the original out of reach.
-            image_files, image_url = await self._build_alert_image_files(message, attachment, body)
-            logger.warning(
-                "Scam image match kind=%s label=%s user=%s channel=%s attachment=%s",
-                match.kind,
-                match.label,
-                message.author,
-                message.channel,
-                attachment.filename,
-            )
-
-            if should_delete:
+        if alert_on_burst and burst_eligible:
+            for attachment in unmatched:
                 try:
-                    await message.delete()
-                    deleted = True
-                    await asyncio.to_thread(
-                        self.manager.update_detection_delete_result,
-                        detection_id,
-                        deleted=True,
-                        delete_error=None,
+                    await asyncio.wait_for(
+                        self._maybe_send_repeated_image_burst_alert(message, attachment),
+                        self.burst_check_timeout_seconds,
                     )
-                except discord.Forbidden:
-                    delete_error = "missing Manage Messages permission"
-                    await asyncio.to_thread(
-                        self.manager.update_detection_delete_result,
-                        detection_id,
-                        deleted=False,
-                        delete_error=delete_error,
+                except asyncio.TimeoutError:
+                    logger.error(
+                        "Scam scan: burst check for %s in message %s timed out after %ss",
+                        attachment.filename,
+                        message.id,
+                        self.burst_check_timeout_seconds,
                     )
-                except discord.HTTPException as e:
-                    delete_error = str(e)
-                    await asyncio.to_thread(
-                        self.manager.update_detection_delete_result,
-                        detection_id,
-                        deleted=False,
-                        delete_error=delete_error,
-                    )
-            else:
-                delete_error = "auto-delete disabled"
-
-            await self._send_detection_log(
-                message,
-                attachment,
-                match,
-                deleted=deleted,
-                delete_error=delete_error,
-                image_files=image_files,
-                image_url=image_url,
-            )
-            if alert_on_burst:
-                await self._maybe_send_cross_channel_alert(message, attachment, body)
-            return True
         return False
+
+    async def _read_and_match(self, message: discord.Message, attachment):
+        """``(body, match)`` for one attachment; ``body`` is None if it could not be read.
+
+        Both steps are bounded: a download or database call that never returns
+        used to hold the whole scan open forever without a word in the log.
+        """
+        try:
+            body = await asyncio.wait_for(attachment.read(use_cached=True), self.scan_step_timeout_seconds)
+        except (discord.HTTPException, asyncio.TimeoutError) as e:
+            logger.warning(
+                "Scam scan: could not read %s from message %s: %s",
+                attachment.filename,
+                message.id,
+                type(e).__name__ if isinstance(e, asyncio.TimeoutError) else e,
+            )
+            return None, None
+        try:
+            match = await asyncio.wait_for(
+                asyncio.to_thread(self.manager.find_match, attachment.filename, body, self.dhash_distance),
+                self.scan_step_timeout_seconds,
+            )
+        except asyncio.TimeoutError:
+            logger.error(
+                "Scam scan: blocklist lookup for %s in message %s timed out after %ss",
+                attachment.filename,
+                message.id,
+                self.scan_step_timeout_seconds,
+            )
+            match = None
+        return body, match
+
+    async def _handle_signature_match(
+        self,
+        message: discord.Message,
+        attachment,
+        body: bytes,
+        match,
+        force_delete: Optional[bool],
+        alert_on_burst: bool,
+        burst_eligible: bool,
+    ) -> bool:
+        logger.warning(
+            "Scam image match kind=%s label=%s user=%s (%s) channel=%s attachment=%s",
+            match.kind,
+            match.label,
+            message.author,
+            message.author.id,
+            getattr(message.channel, "name", message.channel.id),
+            attachment.filename,
+        )
+        detection_id = await asyncio.to_thread(
+            self.manager.record_detection,
+            message,
+            attachment,
+            match,
+            burst_eligible=burst_eligible,
+        )
+        should_delete = self.delete_matches if force_delete is None else force_delete
+        deleted = False
+        delete_error = None
+        # Copied from the bytes already in hand, before the delete below
+        # takes the original out of reach.
+        image_files, image_url = await self._build_alert_image_files(message, attachment, body)
+
+        if should_delete:
+            try:
+                await message.delete()
+                deleted = True
+                await asyncio.to_thread(
+                    self.manager.update_detection_delete_result,
+                    detection_id,
+                    deleted=True,
+                    delete_error=None,
+                )
+            except discord.Forbidden:
+                delete_error = "missing Manage Messages permission"
+                await asyncio.to_thread(
+                    self.manager.update_detection_delete_result,
+                    detection_id,
+                    deleted=False,
+                    delete_error=delete_error,
+                )
+            except discord.HTTPException as e:
+                delete_error = str(e)
+                await asyncio.to_thread(
+                    self.manager.update_detection_delete_result,
+                    detection_id,
+                    deleted=False,
+                    delete_error=delete_error,
+                )
+        else:
+            delete_error = "auto-delete disabled"
+
+        await self._send_detection_log(
+            message,
+            attachment,
+            match,
+            deleted=deleted,
+            delete_error=delete_error,
+            image_files=image_files,
+            image_url=image_url,
+        )
+        if alert_on_burst:
+            await self._maybe_send_cross_channel_alert(message, attachment, body)
+        return True
 
     def _image_burst_metadata_key(self, attachment) -> tuple:
         filename = getattr(attachment, "filename", "") or ""
