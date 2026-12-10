@@ -10,6 +10,7 @@ from config import Config
 from models.user_safety_monitor import UserSafetyMonitor
 from models.translation_manager import TranslationManager
 from models.notification_preferences import should_dm
+from models.message_media import message_attachments
 import logging
 import asyncio
 import random
@@ -1176,7 +1177,7 @@ class EventsController:
                 getattr(Config, "SCAM_IMAGE_SCAN_BOT_MESSAGES", False)
                 and message.guild
                 and message.guild.id == Config.GUILD_ID
-                and message.attachments
+                and message_attachments(message)
             ):
                 await self._handle_scam_image_detection(message)
             return
@@ -1708,8 +1709,10 @@ class EventsController:
             
         has_unspoilered_media = False
         
-        # Check attachments
-        for attachment in message.attachments:
+        # Check attachments, including those of a forwarded message: a forward
+        # keeps the original's spoiler flag, so an unspoilered original stays
+        # unspoilered however it is forwarded.
+        for attachment in message_attachments(message):
             if attachment.filename.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp', '.mp4', '.mov', '.webm', '.avi', '.mkv')):
                 if not attachment.is_spoiler():
                     has_unspoilered_media = True

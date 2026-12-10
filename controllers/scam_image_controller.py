@@ -16,6 +16,7 @@ import discord
 from discord import app_commands
 
 from config import Config
+from models.message_media import message_attachments
 from views.mod_action_view import alert_is_closed
 from views.scam_image_view import (
     ScamImageAddUrlModal,
@@ -246,7 +247,7 @@ class ScamImageController:
             added = 0
             skipped = 0
             async for message in target.history(limit=limit):
-                for attachment in message.attachments:
+                for attachment in message_attachments(message):
                     if attachment.size > self.max_attachment_bytes:
                         skipped += 1
                         continue
@@ -296,7 +297,7 @@ class ScamImageController:
             skipped = 0
             try:
                 async for message in target.history(limit=limit):
-                    if message.author.bot or not message.attachments:
+                    if message.author.bot or not message_attachments(message):
                         continue
                     scanned += 1
                     try:
@@ -662,7 +663,7 @@ class ScamImageController:
                 async for message in channel.history(limit=per_channel_limit, after=since, oldest_first=False):
                     if user and message.author.id != user.id:
                         continue
-                    for attachment in message.attachments:
+                    for attachment in message_attachments(message):
                         content_type = (getattr(attachment, "content_type", None) or "").lower()
                         if not self.manager.is_supported_image(attachment.filename) and not content_type.startswith("image/"):
                             continue
@@ -831,10 +832,11 @@ class ScamImageController:
         alert_on_burst: bool = True,
         burst_eligible: bool = True,
     ) -> bool:
-        if not self.enabled or not message.attachments:
+        attachments = message_attachments(message)
+        if not self.enabled or not attachments:
             return False
 
-        for attachment in message.attachments:
+        for attachment in attachments:
             if attachment.size > self.max_attachment_bytes:
                 continue
             if not self.manager.is_supported_image(attachment.filename):
@@ -1328,7 +1330,7 @@ class ScamImageController:
         for the first of them.
         """
         attachments = [attachment] if attachment is not None else []
-        for other in getattr(message, "attachments", None) or []:
+        for other in message_attachments(message):
             if other is not attachment and getattr(other, "id", None) != getattr(attachment, "id", None):
                 attachments.append(other)
 
